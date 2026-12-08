@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
@@ -22,6 +23,7 @@ namespace SmtpBannerChecker
         private NumericUpDown numTimeout;
         private Button btnQuery;
         private Button btnGeoIp;
+        private Button btnPing;
         private Button btnCancel;
         private Button btnClear;
         private Label lblOutput;
@@ -38,9 +40,9 @@ namespace SmtpBannerChecker
 
         private void InitializeComponents()
         {
-            this.Text = "SMTP Banner 查詢工具 (Telnet Port 25)";
+            this.Text = "SMTP Banner 查詢工具 (Telnet / Geo-IP / Ping)";
             this.Size = new Size(760, 500);
-            this.MinimumSize = new Size(640, 400);
+            this.MinimumSize = new Size(740, 400);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.Font = new Font("Microsoft JhengHei UI", 9.5F, FontStyle.Regular);
             try
@@ -93,7 +95,7 @@ namespace SmtpBannerChecker
             btnQuery = new Button();
             btnQuery.Text = "查詢 SMTP Banner";
             btnQuery.Location = new Point(150, 52);
-            btnQuery.Size = new Size(150, 32);
+            btnQuery.Size = new Size(148, 32);
             btnQuery.BackColor = Color.FromArgb(0, 120, 215);
             btnQuery.ForeColor = Color.White;
             btnQuery.FlatStyle = FlatStyle.Flat;
@@ -103,8 +105,8 @@ namespace SmtpBannerChecker
 
             btnGeoIp = new Button();
             btnGeoIp.Text = "查詢 Geo-IP 國家";
-            btnGeoIp.Location = new Point(310, 52);
-            btnGeoIp.Size = new Size(138, 32);
+            btnGeoIp.Location = new Point(306, 52);
+            btnGeoIp.Size = new Size(134, 32);
             btnGeoIp.BackColor = Color.FromArgb(16, 124, 65);
             btnGeoIp.ForeColor = Color.White;
             btnGeoIp.FlatStyle = FlatStyle.Flat;
@@ -112,18 +114,29 @@ namespace SmtpBannerChecker
             btnGeoIp.Cursor = Cursors.Hand;
             btnGeoIp.Click += BtnGeoIp_Click;
 
+            btnPing = new Button();
+            btnPing.Text = "Ping 測試";
+            btnPing.Location = new Point(448, 52);
+            btnPing.Size = new Size(96, 32);
+            btnPing.BackColor = Color.FromArgb(92, 45, 145);
+            btnPing.ForeColor = Color.White;
+            btnPing.FlatStyle = FlatStyle.Flat;
+            btnPing.FlatAppearance.BorderSize = 0;
+            btnPing.Cursor = Cursors.Hand;
+            btnPing.Click += BtnPing_Click;
+
             btnCancel = new Button();
             btnCancel.Text = "取消";
-            btnCancel.Location = new Point(458, 52);
-            btnCancel.Size = new Size(80, 32);
+            btnCancel.Location = new Point(552, 52);
+            btnCancel.Size = new Size(72, 32);
             btnCancel.Enabled = false;
             btnCancel.Cursor = Cursors.Hand;
             btnCancel.Click += BtnCancel_Click;
 
             btnClear = new Button();
             btnClear.Text = "清除顯示";
-            btnClear.Location = new Point(548, 52);
-            btnClear.Size = new Size(90, 32);
+            btnClear.Location = new Point(632, 52);
+            btnClear.Size = new Size(84, 32);
             btnClear.Cursor = Cursors.Hand;
             btnClear.Click += BtnClear_Click;
 
@@ -135,6 +148,7 @@ namespace SmtpBannerChecker
             topPanel.Controls.Add(numTimeout);
             topPanel.Controls.Add(btnQuery);
             topPanel.Controls.Add(btnGeoIp);
+            topPanel.Controls.Add(btnPing);
             topPanel.Controls.Add(btnCancel);
             topPanel.Controls.Add(btnClear);
 
@@ -144,7 +158,7 @@ namespace SmtpBannerChecker
             contentPanel.Padding = new Padding(12, 0, 12, 12);
 
             lblOutput = new Label();
-            lblOutput.Text = "Telnet / Geo-IP 查詢狀態與結果：";
+            lblOutput.Text = "查詢狀態與結果（SMTP Banner / Geo-IP / Ping）：";
             lblOutput.Dock = DockStyle.Top;
             lblOutput.Height = 24;
 
@@ -718,6 +732,141 @@ namespace SmtpBannerChecker
             }
         }
 
+        private async void BtnPing_Click(object sender, EventArgs e)
+        {
+            string host = txtHost.Text.Trim();
+            if (string.IsNullOrEmpty(host))
+            {
+                MessageBox.Show("請輸入目標 IP 或主機名稱。", "輸入提醒", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                txtHost.Focus();
+                return;
+            }
+
+            int timeoutSeconds = (int)numTimeout.Value;
+            int pingTimeoutMs = Math.Min(timeoutSeconds * 1000, 5000);
+            const int pingCount = 4;
+
+            SetBusyState(true);
+            _cts = new CancellationTokenSource();
+
+            AppendSeparator();
+            AppendLog(string.Format("開始 Ping 測試：{0}（共 {1} 次，單次逾時：{2} 秒）", host, pingCount, pingTimeoutMs / 1000));
+            lblStatus.Text = string.Format("正在 Ping {0} ...", host);
+
+            try
+            {
+                IPAddress ip = await ResolveHostToIpAsync(host, timeoutSeconds * 1000, _cts.Token);
+                if (!string.Equals(host, ip.ToString(), StringComparison.OrdinalIgnoreCase))
+                {
+                    AppendLog(string.Format("Ping {0} [{1}] (使用 32 位元組的資料)：", host, ip));
+                }
+                else
+                {
+                    AppendLog(string.Format("Ping {0} (使用 32 位元組的資料)：", ip));
+                }
+
+                byte[] buffer = Encoding.ASCII.GetBytes("SmtpBannerCheckerPingPayload1234");
+                PingOptions options = new PingOptions(128, true);
+
+                int sent = 0;
+                int received = 0;
+                long minRtt = long.MaxValue;
+                long maxRtt = 0;
+                long totalRtt = 0;
+
+                using (Ping ping = new Ping())
+                {
+                    for (int i = 1; i <= pingCount; i++)
+                    {
+                        _cts.Token.ThrowIfCancellationRequested();
+                        sent++;
+                        lblStatus.Text = string.Format("正在 Ping {0} ({1}/{2})...", ip, i, pingCount);
+
+                        Task<PingReply> pingTask = ping.SendPingAsync(ip, pingTimeoutMs, buffer, options);
+                        PingReply reply = await WaitWithTimeoutAndCancel(pingTask, pingTimeoutMs + 1000, _cts.Token, "Ping 要求逾時。");
+
+                        if (reply.Status == IPStatus.Success)
+                        {
+                            received++;
+                            long rtt = reply.RoundtripTime;
+                            totalRtt += rtt;
+                            if (rtt < minRtt) minRtt = rtt;
+                            if (rtt > maxRtt) maxRtt = rtt;
+
+                            string ttlText = reply.Options != null ? reply.Options.Ttl.ToString() : "-";
+                            AppendLog(string.Format("  [{0}/{1}] 回覆自 {2}: 位元組={3} 時間={4}ms TTL={5}",
+                                i, pingCount, reply.Address, reply.Buffer.Length, rtt, ttlText));
+                        }
+                        else if (reply.Status == IPStatus.TimedOut)
+                        {
+                            AppendLog(string.Format("  [{0}/{1}] 要求等候逾時 (TimedOut)。", i, pingCount));
+                        }
+                        else
+                        {
+                            AppendLog(string.Format("  [{0}/{1}] Ping 失敗：{2}", i, pingCount, reply.Status));
+                        }
+
+                        if (i < pingCount)
+                        {
+                            await Task.Delay(600, _cts.Token);
+                        }
+                    }
+                }
+
+                int lost = sent - received;
+                int lossPercent = sent > 0 ? (lost * 100 / sent) : 0;
+                AppendLog(string.Format("Ping 統計資料 ({0})：", ip));
+                AppendLog(string.Format("  封包：已傳送 = {0}，已收到 = {1}，已遺失 = {2} ({3}% 遺失)",
+                    sent, received, lost, lossPercent));
+
+                if (received > 0)
+                {
+                    long avgRtt = totalRtt / received;
+                    AppendLog(string.Format("  來回時間 (毫秒)：最小值 = {0}ms，最大值 = {1}ms，平均 = {2}ms",
+                        minRtt, maxRtt, avgRtt));
+                    lblStatus.Text = string.Format("Ping 完成 ({0})：收到 {1}/{2}，平均 {3}ms", ip, received, sent, avgRtt);
+                }
+                else
+                {
+                    lblStatus.Text = string.Format("Ping 完成 ({0})：100% 封包遺失", ip);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                lblStatus.Text = "Ping 測試已取消";
+            }
+            catch (TimeoutException ex)
+            {
+                AppendLog("[逾時] " + ex.Message);
+                lblStatus.Text = "Ping 測試逾時";
+            }
+            catch (SocketException ex)
+            {
+                AppendLog(string.Format("[DNS 解析失敗] ({0})：{1}", ex.SocketErrorCode, ex.Message));
+                lblStatus.Text = "DNS 解析失敗";
+            }
+            catch (PingException ex)
+            {
+                string detail = ex.InnerException != null ? ex.InnerException.Message : ex.Message;
+                AppendLog("[Ping 錯誤] " + detail);
+                lblStatus.Text = "Ping 測試失敗";
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[錯誤] " + ex.Message);
+                lblStatus.Text = "Ping 測試失敗";
+            }
+            finally
+            {
+                if (_cts != null)
+                {
+                    _cts.Dispose();
+                    _cts = null;
+                }
+                SetBusyState(false);
+            }
+        }
+
         private void SetBusyState(bool busy)
         {
             txtHost.Enabled = !busy;
@@ -725,6 +874,7 @@ namespace SmtpBannerChecker
             numTimeout.Enabled = !busy;
             btnQuery.Enabled = !busy;
             btnGeoIp.Enabled = !busy;
+            btnPing.Enabled = !busy;
             btnCancel.Enabled = busy;
         }
 

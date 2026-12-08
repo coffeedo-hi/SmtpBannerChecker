@@ -7,6 +7,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 namespace SmtpBannerChecker
@@ -20,6 +21,7 @@ namespace SmtpBannerChecker
         private Label lblTimeout;
         private NumericUpDown numTimeout;
         private Button btnQuery;
+        private Button btnGeoIp;
         private Button btnCancel;
         private Button btnClear;
         private Label lblOutput;
@@ -99,9 +101,20 @@ namespace SmtpBannerChecker
             btnQuery.Cursor = Cursors.Hand;
             btnQuery.Click += BtnQuery_Click;
 
+            btnGeoIp = new Button();
+            btnGeoIp.Text = "查詢 Geo-IP 國家";
+            btnGeoIp.Location = new Point(310, 52);
+            btnGeoIp.Size = new Size(138, 32);
+            btnGeoIp.BackColor = Color.FromArgb(16, 124, 65);
+            btnGeoIp.ForeColor = Color.White;
+            btnGeoIp.FlatStyle = FlatStyle.Flat;
+            btnGeoIp.FlatAppearance.BorderSize = 0;
+            btnGeoIp.Cursor = Cursors.Hand;
+            btnGeoIp.Click += BtnGeoIp_Click;
+
             btnCancel = new Button();
             btnCancel.Text = "取消";
-            btnCancel.Location = new Point(310, 52);
+            btnCancel.Location = new Point(458, 52);
             btnCancel.Size = new Size(80, 32);
             btnCancel.Enabled = false;
             btnCancel.Cursor = Cursors.Hand;
@@ -109,7 +122,7 @@ namespace SmtpBannerChecker
 
             btnClear = new Button();
             btnClear.Text = "清除顯示";
-            btnClear.Location = new Point(400, 52);
+            btnClear.Location = new Point(548, 52);
             btnClear.Size = new Size(90, 32);
             btnClear.Cursor = Cursors.Hand;
             btnClear.Click += BtnClear_Click;
@@ -121,6 +134,7 @@ namespace SmtpBannerChecker
             topPanel.Controls.Add(lblTimeout);
             topPanel.Controls.Add(numTimeout);
             topPanel.Controls.Add(btnQuery);
+            topPanel.Controls.Add(btnGeoIp);
             topPanel.Controls.Add(btnCancel);
             topPanel.Controls.Add(btnClear);
 
@@ -130,7 +144,7 @@ namespace SmtpBannerChecker
             contentPanel.Padding = new Padding(12, 0, 12, 12);
 
             lblOutput = new Label();
-            lblOutput.Text = "Telnet 查詢狀態與 SMTP Banner 結果：";
+            lblOutput.Text = "Telnet / Geo-IP 查詢狀態與結果：";
             lblOutput.Dock = DockStyle.Top;
             lblOutput.Height = 24;
 
@@ -276,6 +290,11 @@ namespace SmtpBannerChecker
                 AppendLog(string.Format("TCP 連線成功 ({0})，等待伺服器回應 SMTP Banner...", remoteInfo));
                 lblStatus.Text = "已連線，正在讀取 SMTP Banner...";
 
+                if (remoteEndPoint != null)
+                {
+                    await TryLogGeoIpQuietlyAsync(remoteEndPoint.Address, Math.Min(timeoutMs, 8000), token);
+                }
+
                 using (NetworkStream stream = client.GetStream())
                 using (StreamReader reader = new StreamReader(stream, Encoding.ASCII))
                 using (StreamWriter writer = new StreamWriter(stream, Encoding.ASCII))
@@ -373,12 +392,339 @@ namespace SmtpBannerChecker
             }
         }
 
+        private async void BtnGeoIp_Click(object sender, EventArgs e)
+        {
+            string host = txtHost.Text.Trim();
+            if (string.IsNullOrEmpty(host))
+            {
+                MessageBox.Show("請輸入目標 IP 或主機名稱。", "輸入提醒", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                txtHost.Focus();
+                return;
+            }
+
+            int timeoutSeconds = (int)numTimeout.Value;
+
+            SetBusyState(true);
+            _cts = new CancellationTokenSource();
+
+            AppendSeparator();
+            AppendLog(string.Format("開始查詢 Geo-IP 國家：{0}", host));
+            lblStatus.Text = string.Format("正在查詢 {0} 的 Geo-IP 資訊...", host);
+
+            try
+            {
+                IPAddress ip = await ResolveHostToIpAsync(host, timeoutSeconds * 1000, _cts.Token);
+                if (!string.Equals(host, ip.ToString(), StringComparison.OrdinalIgnoreCase))
+                {
+                    AppendLog(string.Format("DNS 解析結果：{0} -> {1}", host, ip));
+                }
+
+                await QueryAndDisplayGeoIpAsync(ip, timeoutSeconds * 1000, _cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                lblStatus.Text = "查詢已取消";
+            }
+            catch (TimeoutException ex)
+            {
+                AppendLog("[逾時] " + ex.Message);
+                lblStatus.Text = "Geo-IP 查詢逾時";
+            }
+            catch (SocketException ex)
+            {
+                AppendLog(string.Format("[DNS 解析失敗] ({0})：{1}", ex.SocketErrorCode, ex.Message));
+                lblStatus.Text = "DNS 解析失敗";
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[錯誤] " + ex.Message);
+                lblStatus.Text = "Geo-IP 查詢失敗";
+            }
+            finally
+            {
+                if (_cts != null)
+                {
+                    _cts.Dispose();
+                    _cts = null;
+                }
+                SetBusyState(false);
+            }
+        }
+
+        private async Task TryLogGeoIpQuietlyAsync(IPAddress ip, int timeoutMs, CancellationToken token)
+        {
+            try
+            {
+                if (IsPrivateOrLocalIp(ip))
+                {
+                    AppendLog(string.Format("[Geo-IP] {0} 為區域網路 / 本機位址（無公開國家資訊）", ip));
+                    return;
+                }
+
+                GeoIpResult info = await FetchGeoIpAsync(ip.ToString(), timeoutMs, token);
+                if (info != null)
+                {
+                    AppendLog(string.Format("[Geo-IP] 國家：{0} ({1}) | 地區：{2} | ISP：{3}",
+                        info.Country, info.CountryCode, info.LocationText, info.IspText));
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // Keep SMTP banner query unaffected if Geo-IP lookup fails
+            }
+        }
+
+        private async Task QueryAndDisplayGeoIpAsync(IPAddress ip, int timeoutMs, CancellationToken token)
+        {
+            if (IsPrivateOrLocalIp(ip))
+            {
+                AppendLog(string.Format("[Geo-IP] {0} 為區域網路 / 本機位址，無公開國家資訊。", ip));
+                lblStatus.Text = string.Format("Geo-IP 查詢完成：{0} (區網/本機 IP)", ip);
+                return;
+            }
+
+            GeoIpResult info = await FetchGeoIpAsync(ip.ToString(), timeoutMs, token);
+            if (info == null)
+            {
+                AppendLog("[Geo-IP] 無法取得國家資訊，請確認網路連線或稍後再試。");
+                lblStatus.Text = "Geo-IP 查詢失敗";
+                return;
+            }
+
+            AppendLog(string.Format("  IP 位址   ：{0}", info.Ip));
+            AppendLog(string.Format("  所屬國家  ：{0} ({1})", info.Country, info.CountryCode));
+            if (!string.IsNullOrEmpty(info.LocationText))
+            {
+                AppendLog(string.Format("  地區/城市 ：{0}", info.LocationText));
+            }
+            if (!string.IsNullOrEmpty(info.IspText))
+            {
+                AppendLog(string.Format("  ISP / 組織：{0}", info.IspText));
+            }
+            AppendLog("Geo-IP 查詢完成。");
+            lblStatus.Text = string.Format("Geo-IP 查詢完成：{0} - {1} ({2})", info.Ip, info.Country, info.CountryCode);
+        }
+
+        private static async Task<IPAddress> ResolveHostToIpAsync(string host, int timeoutMs, CancellationToken token)
+        {
+            IPAddress parsed;
+            if (IPAddress.TryParse(host, out parsed))
+            {
+                return parsed;
+            }
+
+            Task<IPAddress[]> dnsTask = Dns.GetHostAddressesAsync(host);
+            IPAddress[] addresses = await WaitWithTimeoutAndCancel(dnsTask, timeoutMs, token,
+                string.Format("解析主機名稱 {0} 逾時。", host));
+
+            if (addresses == null || addresses.Length == 0)
+            {
+                throw new Exception("找不到對應的 IP 位址。");
+            }
+
+            foreach (IPAddress addr in addresses)
+            {
+                if (addr.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    return addr;
+                }
+            }
+
+            return addresses[0];
+        }
+
+        private static bool IsPrivateOrLocalIp(IPAddress ip)
+        {
+            if (IPAddress.IsLoopback(ip))
+            {
+                return true;
+            }
+
+            if (ip.AddressFamily == AddressFamily.InterNetwork)
+            {
+                byte[] b = ip.GetAddressBytes();
+                if (b[0] == 10) return true;
+                if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
+                if (b[0] == 192 && b[1] == 168) return true;
+                if (b[0] == 169 && b[1] == 254) return true;
+                if (b[0] == 127 || b[0] == 0) return true;
+            }
+
+            return false;
+        }
+
+        private static async Task<GeoIpResult> FetchGeoIpAsync(string ip, int timeoutMs, CancellationToken token)
+        {
+            // Enable TLS 1.2 for HTTPS fallback on .NET Framework 4.x
+            try
+            {
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+            }
+            catch
+            {
+            }
+
+            // Primary API: ip-api.com (no key required)
+            try
+            {
+                string url = "http://ip-api.com/json/" + Uri.EscapeDataString(ip)
+                    + "?fields=status,message,country,countryCode,regionName,city,isp,org,query";
+                string json = await HttpGetStringAsync(url, timeoutMs, token);
+                GeoIpResult result = ParseIpApiResponse(json, ip);
+                if (result != null)
+                {
+                    return result;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // Fall through to backup API
+            }
+
+            // Backup API: ipwho.is (HTTPS, no key required)
+            string backupUrl = "https://ipwho.is/" + Uri.EscapeDataString(ip);
+            string backupJson = await HttpGetStringAsync(backupUrl, timeoutMs, token);
+            return ParseIpWhoIsResponse(backupJson, ip);
+        }
+
+        private static async Task<string> HttpGetStringAsync(string url, int timeoutMs, CancellationToken token)
+        {
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url);
+            request.Method = "GET";
+            request.Timeout = timeoutMs;
+            request.ReadWriteTimeout = timeoutMs;
+            request.UserAgent = "SmtpBannerChecker/1.0";
+
+            using (token.Register(delegate { try { request.Abort(); } catch { } }))
+            {
+                Task<WebResponse> respTask = request.GetResponseAsync();
+                using (WebResponse response = await WaitWithTimeoutAndCancel(respTask, timeoutMs, token, "Geo-IP 查詢連線逾時。"))
+                using (Stream stream = response.GetResponseStream())
+                using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                {
+                    Task<string> readTask = reader.ReadToEndAsync();
+                    return await WaitWithTimeoutAndCancel(readTask, timeoutMs, token, "讀取 Geo-IP 回應逾時。");
+                }
+            }
+        }
+
+        private static GeoIpResult ParseIpApiResponse(string json, string fallbackIp)
+        {
+            JavaScriptSerializer serializer = new JavaScriptSerializer();
+            Dictionary<string, object> dict = serializer.Deserialize<Dictionary<string, object>>(json);
+            if (dict == null) return null;
+
+            string status = GetDictString(dict, "status");
+            if (!string.Equals(status, "success", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            GeoIpResult res = new GeoIpResult();
+            res.Ip = GetDictString(dict, "query");
+            if (string.IsNullOrEmpty(res.Ip)) res.Ip = fallbackIp;
+            res.Country = GetDictString(dict, "country");
+            res.CountryCode = GetDictString(dict, "countryCode");
+            res.Region = GetDictString(dict, "regionName");
+            res.City = GetDictString(dict, "city");
+            res.Isp = GetDictString(dict, "isp");
+            res.Org = GetDictString(dict, "org");
+            return res;
+        }
+
+        private static GeoIpResult ParseIpWhoIsResponse(string json, string fallbackIp)
+        {
+            JavaScriptSerializer serializer = new JavaScriptSerializer();
+            Dictionary<string, object> dict = serializer.Deserialize<Dictionary<string, object>>(json);
+            if (dict == null) return null;
+
+            object successObj;
+            if (dict.TryGetValue("success", out successObj) && successObj is bool && !(bool)successObj)
+            {
+                string msg = GetDictString(dict, "message");
+                throw new Exception("Geo-IP API 回傳失敗：" + msg);
+            }
+
+            GeoIpResult res = new GeoIpResult();
+            res.Ip = GetDictString(dict, "ip");
+            if (string.IsNullOrEmpty(res.Ip)) res.Ip = fallbackIp;
+            res.Country = GetDictString(dict, "country");
+            res.CountryCode = GetDictString(dict, "country_code");
+            res.Region = GetDictString(dict, "region");
+            res.City = GetDictString(dict, "city");
+
+            object connObj;
+            if (dict.TryGetValue("connection", out connObj) && connObj is Dictionary<string, object>)
+            {
+                Dictionary<string, object> conn = (Dictionary<string, object>)connObj;
+                res.Isp = GetDictString(conn, "isp");
+                res.Org = GetDictString(conn, "org");
+            }
+            return res;
+        }
+
+        private static string GetDictString(Dictionary<string, object> dict, string key)
+        {
+            object val;
+            if (dict.TryGetValue(key, out val) && val != null)
+            {
+                return val.ToString();
+            }
+            return "";
+        }
+
+        private class GeoIpResult
+        {
+            public string Ip;
+            public string Country;
+            public string CountryCode;
+            public string Region;
+            public string City;
+            public string Isp;
+            public string Org;
+
+            public string LocationText
+            {
+                get
+                {
+                    if (!string.IsNullOrEmpty(Region) && !string.IsNullOrEmpty(City) &&
+                        !string.Equals(Region, City, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return Region + " / " + City;
+                    }
+                    return !string.IsNullOrEmpty(City) ? City : Region;
+                }
+            }
+
+            public string IspText
+            {
+                get
+                {
+                    if (!string.IsNullOrEmpty(Isp) && !string.IsNullOrEmpty(Org) &&
+                        !string.Equals(Isp, Org, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return Isp + " (" + Org + ")";
+                    }
+                    return !string.IsNullOrEmpty(Isp) ? Isp : Org;
+                }
+            }
+        }
+
         private void SetBusyState(bool busy)
         {
             txtHost.Enabled = !busy;
             txtPort.Enabled = !busy;
             numTimeout.Enabled = !busy;
             btnQuery.Enabled = !busy;
+            btnGeoIp.Enabled = !busy;
             btnCancel.Enabled = busy;
         }
 

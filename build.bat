@@ -9,7 +9,7 @@ if not exist %CSC% (
 )
 
 echo 正在編譯 SmtpBannerChecker.exe ...
-%CSC% /nologo /target:winexe /codepage:65001 /utf8output /win32icon:app.ico /out:SmtpBannerChecker.exe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll Program.cs MainForm.cs
+%CSC% /nologo /target:winexe /codepage:65001 /utf8output /win32icon:app.ico /out:SmtpBannerChecker.exe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Web.Extensions.dll Program.cs MainForm.cs
 
 if %errorlevel% equ 0 (
     echo 編譯成功！已產生 SmtpBannerChecker.exe

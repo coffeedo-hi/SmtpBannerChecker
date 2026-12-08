@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -26,6 +27,7 @@ namespace SmtpBannerChecker
         private Button btnPing;
         private Button btnCancel;
         private Button btnClear;
+        private CheckBox chkAutoGeoIp;
         private Label lblOutput;
         private TextBox txtOutput;
         private StatusStrip statusStrip;
@@ -57,7 +59,7 @@ namespace SmtpBannerChecker
             // Top input panel
             Panel topPanel = new Panel();
             topPanel.Dock = DockStyle.Top;
-            topPanel.Height = 96;
+            topPanel.Height = 122;
             topPanel.Padding = new Padding(12);
 
             lblHost = new Label();
@@ -68,6 +70,7 @@ namespace SmtpBannerChecker
             txtHost = new TextBox();
             txtHost.Location = new Point(150, 15);
             txtHost.Width = 260;
+            txtHost.MaxLength = 253;
             txtHost.Text = "";
 
             lblPort = new Label();
@@ -140,6 +143,13 @@ namespace SmtpBannerChecker
             btnClear.Cursor = Cursors.Hand;
             btnClear.Click += BtnClear_Click;
 
+            chkAutoGeoIp = new CheckBox();
+            chkAutoGeoIp.Text = "查詢 SMTP Banner 時自動透過 HTTPS 查詢外部 Geo-IP（預設關閉，避免未預期對外傳送目標 IP）";
+            chkAutoGeoIp.AutoSize = true;
+            chkAutoGeoIp.Location = new Point(150, 92);
+            chkAutoGeoIp.Checked = false;
+            chkAutoGeoIp.ForeColor = Color.FromArgb(70, 70, 70);
+
             topPanel.Controls.Add(lblHost);
             topPanel.Controls.Add(txtHost);
             topPanel.Controls.Add(lblPort);
@@ -151,6 +161,7 @@ namespace SmtpBannerChecker
             topPanel.Controls.Add(btnPing);
             topPanel.Controls.Add(btnCancel);
             topPanel.Controls.Add(btnClear);
+            topPanel.Controls.Add(chkAutoGeoIp);
 
             // Output label & panel
             Panel contentPanel = new Panel();
@@ -227,11 +238,9 @@ namespace SmtpBannerChecker
 
         private async void BtnQuery_Click(object sender, EventArgs e)
         {
-            string host = txtHost.Text.Trim();
-            if (string.IsNullOrEmpty(host))
+            string host;
+            if (!TryValidateHostInput(out host))
             {
-                MessageBox.Show("請輸入目標 IP 或主機名稱。", "輸入提醒", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                txtHost.Focus();
                 return;
             }
 
@@ -304,7 +313,7 @@ namespace SmtpBannerChecker
                 AppendLog(string.Format("TCP 連線成功 ({0})，等待伺服器回應 SMTP Banner...", remoteInfo));
                 lblStatus.Text = "已連線，正在讀取 SMTP Banner...";
 
-                if (remoteEndPoint != null)
+                if (remoteEndPoint != null && chkAutoGeoIp.Checked)
                 {
                     await TryLogGeoIpQuietlyAsync(remoteEndPoint.Address, Math.Min(timeoutMs, 8000), token);
                 }
@@ -316,12 +325,22 @@ namespace SmtpBannerChecker
                     writer.NewLine = "\r\n";
                     writer.AutoFlush = true;
 
-                    // 2. Read SMTP Banner (supports multi-line 220- ... 220 ...)
+                    // 2. Read SMTP Banner with line/size limits (anti-DoS)
+                    const int maxBannerLines = 32;
+                    const int maxLineChars = 1024;
+                    const int maxTotalChars = 8192;
+                    int totalChars = 0;
+
                     List<string> bannerLines = new List<string>();
                     while (true)
                     {
-                        Task<string> readTask = reader.ReadLineAsync();
-                        string line = await WaitWithTimeoutAndCancel(readTask, timeoutMs, token,
+                        if (bannerLines.Count >= maxBannerLines || totalChars >= maxTotalChars)
+                        {
+                            AppendLog("[安全限制] 伺服器 Banner 回應超過安全上限，已中止繼續讀取。");
+                            break;
+                        }
+
+                        string line = await ReadLineLimitedAsync(reader, maxLineChars, timeoutMs, token,
                             "已建立連線，但等待伺服器回傳 SMTP Banner 逾時。");
 
                         if (line == null)
@@ -335,8 +354,10 @@ namespace SmtpBannerChecker
                             break;
                         }
 
-                        bannerLines.Add(line);
-                        AppendLog("<< " + line);
+                        totalChars += line.Length;
+                        string safeLine = SanitizeOutput(line);
+                        bannerLines.Add(safeLine);
+                        AppendLog("<< " + safeLine);
 
                         // RFC 5321: multi-line reply has '-' at index 3 (e.g. "220-..."), final line has ' ' or shorter
                         if (line.Length < 4 || line[3] != '-')
@@ -353,11 +374,10 @@ namespace SmtpBannerChecker
                         await writer.WriteLineAsync("QUIT");
                         AppendLog(">> QUIT");
 
-                        Task<string> quitReadTask = reader.ReadLineAsync();
-                        string quitReply = await WaitWithTimeoutAndCancel(quitReadTask, 3000, token, null);
+                        string quitReply = await ReadLineLimitedAsync(reader, maxLineChars, 3000, token, null);
                         if (!string.IsNullOrEmpty(quitReply))
                         {
-                            AppendLog("<< " + quitReply);
+                            AppendLog("<< " + SanitizeOutput(quitReply));
                         }
                     }
                     catch
@@ -408,11 +428,9 @@ namespace SmtpBannerChecker
 
         private async void BtnGeoIp_Click(object sender, EventArgs e)
         {
-            string host = txtHost.Text.Trim();
-            if (string.IsNullOrEmpty(host))
+            string host;
+            if (!TryValidateHostInput(out host))
             {
-                MessageBox.Show("請輸入目標 IP 或主機名稱。", "輸入提醒", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                txtHost.Focus();
                 return;
             }
 
@@ -479,7 +497,8 @@ namespace SmtpBannerChecker
                 if (info != null)
                 {
                     AppendLog(string.Format("[Geo-IP] 國家：{0} ({1}) | 地區：{2} | ISP：{3}",
-                        info.Country, info.CountryCode, info.LocationText, info.IspText));
+                        SanitizeOutput(info.Country), SanitizeOutput(info.CountryCode),
+                        SanitizeOutput(info.LocationText), SanitizeOutput(info.IspText)));
                 }
             }
             catch (OperationCanceledException)
@@ -509,18 +528,19 @@ namespace SmtpBannerChecker
                 return;
             }
 
-            AppendLog(string.Format("  IP 位址   ：{0}", info.Ip));
-            AppendLog(string.Format("  所屬國家  ：{0} ({1})", info.Country, info.CountryCode));
+            AppendLog(string.Format("  IP 位址   ：{0}", SanitizeOutput(info.Ip)));
+            AppendLog(string.Format("  所屬國家  ：{0} ({1})", SanitizeOutput(info.Country), SanitizeOutput(info.CountryCode)));
             if (!string.IsNullOrEmpty(info.LocationText))
             {
-                AppendLog(string.Format("  地區/城市 ：{0}", info.LocationText));
+                AppendLog(string.Format("  地區/城市 ：{0}", SanitizeOutput(info.LocationText)));
             }
             if (!string.IsNullOrEmpty(info.IspText))
             {
-                AppendLog(string.Format("  ISP / 組織：{0}", info.IspText));
+                AppendLog(string.Format("  ISP / 組織：{0}", SanitizeOutput(info.IspText)));
             }
             AppendLog("Geo-IP 查詢完成。");
-            lblStatus.Text = string.Format("Geo-IP 查詢完成：{0} - {1} ({2})", info.Ip, info.Country, info.CountryCode);
+            lblStatus.Text = string.Format("Geo-IP 查詢完成：{0} - {1} ({2})",
+                SanitizeOutput(info.Ip), SanitizeOutput(info.Country), SanitizeOutput(info.CountryCode));
         }
 
         private static async Task<IPAddress> ResolveHostToIpAsync(string host, int timeoutMs, CancellationToken token)
@@ -553,7 +573,17 @@ namespace SmtpBannerChecker
 
         private static bool IsPrivateOrLocalIp(IPAddress ip)
         {
-            if (IPAddress.IsLoopback(ip))
+            if (ip == null)
+            {
+                return true;
+            }
+
+            if (ip.IsIPv4MappedToIPv6)
+            {
+                ip = ip.MapToIPv4();
+            }
+
+            if (IPAddress.IsLoopback(ip) || IPAddress.Any.Equals(ip) || IPAddress.IPv6Any.Equals(ip))
             {
                 return true;
             }
@@ -561,11 +591,29 @@ namespace SmtpBannerChecker
             if (ip.AddressFamily == AddressFamily.InterNetwork)
             {
                 byte[] b = ip.GetAddressBytes();
-                if (b[0] == 10) return true;
-                if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
-                if (b[0] == 192 && b[1] == 168) return true;
-                if (b[0] == 169 && b[1] == 254) return true;
-                if (b[0] == 127 || b[0] == 0) return true;
+                if (b[0] == 0) return true;                                // 0.0.0.0/8
+                if (b[0] == 10) return true;                               // 10.0.0.0/8 (RFC 1918)
+                if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return true; // 100.64.0.0/10 (CGNAT)
+                if (b[0] == 127) return true;                              // 127.0.0.0/8 (Loopback)
+                if (b[0] == 169 && b[1] == 254) return true;               // 169.254.0.0/16 (Link-local)
+                if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;  // 172.16.0.0/12 (RFC 1918)
+                if (b[0] == 192 && b[1] == 168) return true;               // 192.168.0.0/16 (RFC 1918)
+                if (b[0] >= 224) return true;                              // 224.0.0.0/4 Multicast & 240.0.0.0/4 Reserved
+                return false;
+            }
+
+            if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6Multicast)
+                {
+                    return true;
+                }
+                byte[] b = ip.GetAddressBytes();
+                // Unique Local Address (fc00::/7)
+                if ((b[0] & 0xFE) == 0xFC)
+                {
+                    return true;
+                }
             }
 
             return false;
@@ -573,7 +621,7 @@ namespace SmtpBannerChecker
 
         private static async Task<GeoIpResult> FetchGeoIpAsync(string ip, int timeoutMs, CancellationToken token)
         {
-            // Enable TLS 1.2 for HTTPS fallback on .NET Framework 4.x
+            // Enforce TLS 1.2 for HTTPS requests on .NET Framework 4.x
             try
             {
                 ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
@@ -582,13 +630,12 @@ namespace SmtpBannerChecker
             {
             }
 
-            // Primary API: ip-api.com (no key required)
+            // Primary API (HTTPS only): ipwho.is
             try
             {
-                string url = "http://ip-api.com/json/" + Uri.EscapeDataString(ip)
-                    + "?fields=status,message,country,countryCode,regionName,city,isp,org,query";
-                string json = await HttpGetStringAsync(url, timeoutMs, token);
-                GeoIpResult result = ParseIpApiResponse(json, ip);
+                string primaryUrl = "https://ipwho.is/" + Uri.EscapeDataString(ip);
+                string primaryJson = await HttpGetStringAsync(primaryUrl, timeoutMs, token);
+                GeoIpResult result = ParseIpWhoIsResponse(primaryJson, ip);
                 if (result != null)
                 {
                     return result;
@@ -600,22 +647,24 @@ namespace SmtpBannerChecker
             }
             catch
             {
-                // Fall through to backup API
+                // Fall through to HTTPS backup API
             }
 
-            // Backup API: ipwho.is (HTTPS, no key required)
-            string backupUrl = "https://ipwho.is/" + Uri.EscapeDataString(ip);
+            // Backup API (HTTPS only): ipapi.co
+            string backupUrl = "https://ipapi.co/" + Uri.EscapeDataString(ip) + "/json/";
             string backupJson = await HttpGetStringAsync(backupUrl, timeoutMs, token);
-            return ParseIpWhoIsResponse(backupJson, ip);
+            return ParseIpApiCoResponse(backupJson, ip);
         }
 
         private static async Task<string> HttpGetStringAsync(string url, int timeoutMs, CancellationToken token)
         {
+            const int maxResponseChars = 65536; // 64 KB limit (anti-DoS)
             HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url);
             request.Method = "GET";
             request.Timeout = timeoutMs;
             request.ReadWriteTimeout = timeoutMs;
-            request.UserAgent = "SmtpBannerChecker/1.0";
+            request.AllowAutoRedirect = false;
+            request.UserAgent = "SmtpBannerChecker/1.1";
 
             using (token.Register(delegate { try { request.Abort(); } catch { } }))
             {
@@ -624,33 +673,49 @@ namespace SmtpBannerChecker
                 using (Stream stream = response.GetResponseStream())
                 using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
                 {
-                    Task<string> readTask = reader.ReadToEndAsync();
-                    return await WaitWithTimeoutAndCancel(readTask, timeoutMs, token, "讀取 Geo-IP 回應逾時。");
+                    StringBuilder sb = new StringBuilder();
+                    char[] buf = new char[4096];
+                    while (true)
+                    {
+                        Task<int> readTask = reader.ReadAsync(buf, 0, buf.Length);
+                        int read = await WaitWithTimeoutAndCancel(readTask, timeoutMs, token, "讀取 Geo-IP 回應逾時。");
+                        if (read <= 0)
+                        {
+                            break;
+                        }
+                        sb.Append(buf, 0, read);
+                        if (sb.Length > maxResponseChars)
+                        {
+                            throw new Exception("Geo-IP 回應內容超過安全大小上限（64 KB），已中止讀取。");
+                        }
+                    }
+                    return sb.ToString();
                 }
             }
         }
 
-        private static GeoIpResult ParseIpApiResponse(string json, string fallbackIp)
+        private static GeoIpResult ParseIpApiCoResponse(string json, string fallbackIp)
         {
             JavaScriptSerializer serializer = new JavaScriptSerializer();
             Dictionary<string, object> dict = serializer.Deserialize<Dictionary<string, object>>(json);
             if (dict == null) return null;
 
-            string status = GetDictString(dict, "status");
-            if (!string.Equals(status, "success", StringComparison.OrdinalIgnoreCase))
+            object errObj;
+            if (dict.TryGetValue("error", out errObj) && errObj is bool && (bool)errObj)
             {
-                return null;
+                string reason = GetDictString(dict, "reason");
+                throw new Exception("Geo-IP API 回傳失敗：" + SanitizeOutput(reason));
             }
 
             GeoIpResult res = new GeoIpResult();
-            res.Ip = GetDictString(dict, "query");
+            res.Ip = GetDictString(dict, "ip");
             if (string.IsNullOrEmpty(res.Ip)) res.Ip = fallbackIp;
-            res.Country = GetDictString(dict, "country");
-            res.CountryCode = GetDictString(dict, "countryCode");
-            res.Region = GetDictString(dict, "regionName");
+            res.Country = GetDictString(dict, "country_name");
+            res.CountryCode = GetDictString(dict, "country_code");
+            res.Region = GetDictString(dict, "region");
             res.City = GetDictString(dict, "city");
-            res.Isp = GetDictString(dict, "isp");
-            res.Org = GetDictString(dict, "org");
+            res.Isp = GetDictString(dict, "org");
+            res.Org = "";
             return res;
         }
 
@@ -734,11 +799,9 @@ namespace SmtpBannerChecker
 
         private async void BtnPing_Click(object sender, EventArgs e)
         {
-            string host = txtHost.Text.Trim();
-            if (string.IsNullOrEmpty(host))
+            string host;
+            if (!TryValidateHostInput(out host))
             {
-                MessageBox.Show("請輸入目標 IP 或主機名稱。", "輸入提醒", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                txtHost.Focus();
                 return;
             }
 
@@ -867,6 +930,95 @@ namespace SmtpBannerChecker
             }
         }
 
+        private bool TryValidateHostInput(out string host)
+        {
+            host = txtHost.Text.Trim();
+            if (string.IsNullOrEmpty(host))
+            {
+                MessageBox.Show("請輸入目標 IP 或主機名稱。", "輸入提醒", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                txtHost.Focus();
+                return false;
+            }
+
+            if (host.Length > 253 || Uri.CheckHostName(host) == UriHostNameType.Unknown)
+            {
+                MessageBox.Show("請輸入合法的 IP 位址或網域名稱（不可包含空白或特殊字元）。", "輸入格式錯誤", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                txtHost.Focus();
+                return false;
+            }
+
+            return true;
+        }
+
+        private static async Task<string> ReadLineLimitedAsync(StreamReader reader, int maxChars, int timeoutMs, CancellationToken token, string timeoutMessage)
+        {
+            StringBuilder sb = new StringBuilder();
+            char[] ch = new char[1];
+            bool anyRead = false;
+
+            while (true)
+            {
+                Task<int> readTask = reader.ReadAsync(ch, 0, 1);
+                int n = await WaitWithTimeoutAndCancel(readTask, timeoutMs, token, timeoutMessage);
+                if (n <= 0)
+                {
+                    return anyRead ? sb.ToString() : null;
+                }
+
+                anyRead = true;
+                char c = ch[0];
+                if (c == '\n')
+                {
+                    break;
+                }
+                if (c == '\r')
+                {
+                    continue;
+                }
+
+                if (sb.Length < maxChars)
+                {
+                    sb.Append(c);
+                }
+                else
+                {
+                    sb.Append(" ...[已截斷]");
+                    break;
+                }
+            }
+
+            return sb.ToString();
+        }
+
+        private static string SanitizeOutput(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return "";
+            }
+
+            StringBuilder sb = new StringBuilder(text.Length);
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == '\t')
+                {
+                    sb.Append(' ');
+                    continue;
+                }
+                if (char.IsControl(c))
+                {
+                    continue;
+                }
+                if (CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.Format)
+                {
+                    continue;
+                }
+                sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
         private void SetBusyState(bool busy)
         {
             txtHost.Enabled = !busy;
@@ -875,6 +1027,7 @@ namespace SmtpBannerChecker
             btnQuery.Enabled = !busy;
             btnGeoIp.Enabled = !busy;
             btnPing.Enabled = !busy;
+            chkAutoGeoIp.Enabled = !busy;
             btnCancel.Enabled = busy;
         }
 

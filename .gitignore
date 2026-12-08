@@ -1,0 +1,13 @@
+# Visual Studio / Build artifacts
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.cache
+*.pdb
+
+# OS files
+Thumbs.db
+desktop.ini
+.DS_Store

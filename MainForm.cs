@@ -311,11 +311,12 @@ namespace SmtpBannerChecker
                     writer.NewLine = "\r\n";
                     writer.AutoFlush = true;
 
-                    // 2. Read SMTP Banner with line/size limits (anti-DoS)
+                    // 2. Read SMTP Banner with line/size limits and fixed total deadline (anti-DoS / anti-Slowloris)
                     const int maxBannerLines = 32;
                     const int maxLineChars = 1024;
                     const int maxTotalChars = 8192;
                     int totalChars = 0;
+                    DateTime bannerDeadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
 
                     List<string> bannerLines = new List<string>();
                     while (true)
@@ -326,7 +327,13 @@ namespace SmtpBannerChecker
                             break;
                         }
 
-                        string line = await ReadLineLimitedAsync(reader, maxLineChars, timeoutMs, token,
+                        int remainingMs = (int)(bannerDeadline - DateTime.UtcNow).TotalMilliseconds;
+                        if (remainingMs <= 0)
+                        {
+                            throw new TimeoutException("已建立連線，但等待伺服器回傳完整 SMTP Banner 逾時。");
+                        }
+
+                        string line = await ReadLineLimitedAsync(reader, maxLineChars, remainingMs, token,
                             "已建立連線，但等待伺服器回傳 SMTP Banner 逾時。");
 
                         if (line == null)
@@ -579,13 +586,20 @@ namespace SmtpBannerChecker
 
         private static async Task<GeoIpResult> FetchGeoIpAsync(string ip, int timeoutMs, CancellationToken token)
         {
-            // Enforce TLS 1.2 for HTTPS requests on .NET Framework 4.x
+            // Enforce TLS 1.2 / 1.3 only (disable legacy SSL 3.0 / TLS 1.0 / TLS 1.1)
             try
             {
-                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)12288;
             }
             catch
             {
+                try
+                {
+                    ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+                }
+                catch
+                {
+                }
             }
 
             // Primary API (HTTPS only): ipwho.is
@@ -626,6 +640,7 @@ namespace SmtpBannerChecker
 
             using (token.Register(delegate { try { request.Abort(); } catch { } }))
             {
+                DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
                 Task<WebResponse> respTask = request.GetResponseAsync();
                 using (WebResponse response = await WaitWithTimeoutAndCancel(respTask, timeoutMs, token, "Geo-IP 查詢連線逾時。"))
                 using (Stream stream = response.GetResponseStream())
@@ -635,8 +650,14 @@ namespace SmtpBannerChecker
                     char[] buf = new char[4096];
                     while (true)
                     {
+                        int remainingMs = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+                        if (remainingMs <= 0)
+                        {
+                            throw new TimeoutException("讀取 Geo-IP 回應總時間逾時。");
+                        }
+
                         Task<int> readTask = reader.ReadAsync(buf, 0, buf.Length);
-                        int read = await WaitWithTimeoutAndCancel(readTask, timeoutMs, token, "讀取 Geo-IP 回應逾時。");
+                        int read = await WaitWithTimeoutAndCancel(readTask, remainingMs, token, "讀取 Geo-IP 回應逾時。");
                         if (read <= 0)
                         {
                             break;
@@ -687,7 +708,7 @@ namespace SmtpBannerChecker
             if (dict.TryGetValue("success", out successObj) && successObj is bool && !(bool)successObj)
             {
                 string msg = GetDictString(dict, "message");
-                throw new Exception("Geo-IP API 回傳失敗：" + msg);
+                throw new Exception("Geo-IP API 回傳失敗：" + SanitizeOutput(msg));
             }
 
             GeoIpResult res = new GeoIpResult();
@@ -913,11 +934,18 @@ namespace SmtpBannerChecker
             StringBuilder sb = new StringBuilder();
             char[] ch = new char[1];
             bool anyRead = false;
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
 
             while (true)
             {
+                int remainingMs = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+                if (remainingMs <= 0)
+                {
+                    throw new TimeoutException(timeoutMessage ?? "讀取逾時。");
+                }
+
                 Task<int> readTask = reader.ReadAsync(ch, 0, 1);
-                int n = await WaitWithTimeoutAndCancel(readTask, timeoutMs, token, timeoutMessage);
+                int n = await WaitWithTimeoutAndCancel(readTask, remainingMs, token, timeoutMessage);
                 if (n <= 0)
                 {
                     return anyRead ? sb.ToString() : null;

@@ -27,7 +27,6 @@ namespace SmtpBannerChecker
         private Button btnPing;
         private Button btnCancel;
         private Button btnClear;
-        private CheckBox chkAutoGeoIp;
         private Label lblOutput;
         private TextBox txtOutput;
         private StatusStrip statusStrip;
@@ -59,7 +58,7 @@ namespace SmtpBannerChecker
             // Top input panel
             Panel topPanel = new Panel();
             topPanel.Dock = DockStyle.Top;
-            topPanel.Height = 122;
+            topPanel.Height = 96;
             topPanel.Padding = new Padding(12);
 
             lblHost = new Label();
@@ -143,13 +142,6 @@ namespace SmtpBannerChecker
             btnClear.Cursor = Cursors.Hand;
             btnClear.Click += BtnClear_Click;
 
-            chkAutoGeoIp = new CheckBox();
-            chkAutoGeoIp.Text = "查詢 SMTP Banner 時自動透過 HTTPS 查詢外部 Geo-IP（預設關閉，避免未預期對外傳送目標 IP）";
-            chkAutoGeoIp.AutoSize = true;
-            chkAutoGeoIp.Location = new Point(150, 92);
-            chkAutoGeoIp.Checked = false;
-            chkAutoGeoIp.ForeColor = Color.FromArgb(70, 70, 70);
-
             topPanel.Controls.Add(lblHost);
             topPanel.Controls.Add(txtHost);
             topPanel.Controls.Add(lblPort);
@@ -161,7 +153,6 @@ namespace SmtpBannerChecker
             topPanel.Controls.Add(btnPing);
             topPanel.Controls.Add(btnCancel);
             topPanel.Controls.Add(btnClear);
-            topPanel.Controls.Add(chkAutoGeoIp);
 
             // Output label & panel
             Panel contentPanel = new Panel();
@@ -312,11 +303,6 @@ namespace SmtpBannerChecker
 
                 AppendLog(string.Format("TCP 連線成功 ({0})，等待伺服器回應 SMTP Banner...", remoteInfo));
                 lblStatus.Text = "已連線，正在讀取 SMTP Banner...";
-
-                if (remoteEndPoint != null && chkAutoGeoIp.Checked)
-                {
-                    await TryLogGeoIpQuietlyAsync(remoteEndPoint.Address, Math.Min(timeoutMs, 8000), token);
-                }
 
                 using (NetworkStream stream = client.GetStream())
                 using (StreamReader reader = new StreamReader(stream, Encoding.ASCII))
@@ -480,34 +466,6 @@ namespace SmtpBannerChecker
                     _cts = null;
                 }
                 SetBusyState(false);
-            }
-        }
-
-        private async Task TryLogGeoIpQuietlyAsync(IPAddress ip, int timeoutMs, CancellationToken token)
-        {
-            try
-            {
-                if (IsPrivateOrLocalIp(ip))
-                {
-                    AppendLog(string.Format("[Geo-IP] {0} 為區域網路 / 本機位址（無公開國家資訊）", ip));
-                    return;
-                }
-
-                GeoIpResult info = await FetchGeoIpAsync(ip.ToString(), timeoutMs, token);
-                if (info != null)
-                {
-                    AppendLog(string.Format("[Geo-IP] 國家：{0} ({1}) | 地區：{2} | ISP：{3}",
-                        SanitizeOutput(info.Country), SanitizeOutput(info.CountryCode),
-                        SanitizeOutput(info.LocationText), SanitizeOutput(info.IspText)));
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch
-            {
-                // Keep SMTP banner query unaffected if Geo-IP lookup fails
             }
         }
 
@@ -1027,7 +985,6 @@ namespace SmtpBannerChecker
             btnQuery.Enabled = !busy;
             btnGeoIp.Enabled = !busy;
             btnPing.Enabled = !busy;
-            chkAutoGeoIp.Enabled = !busy;
             btnCancel.Enabled = busy;
         }
 

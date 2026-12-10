@@ -136,8 +136,8 @@
 ## 安全性設計
 
 - **無外部 Shell 呼叫**：全程使用 .NET 原生 `TcpClient`、`Ping`、`HttpWebRequest`，杜絕命令注入風險。
-- **全程 HTTPS 查詢與禁止重導向**：Geo-IP 查詢僅透過 TLS 1.2 HTTPS 連線，並停用 `AllowAutoRedirect`。
-- **防拒絕服務（DoS / OOM）上限保護**：SMTP Banner 限制最多 32 行／單行 1,024 字元／總計 8 KB；Geo-IP 回應限制上限 64 KB。
+- **全程 HTTPS 查詢與禁止重導向**：Geo-IP 查詢強制僅允許 TLS 1.2 / 1.3（停用舊版 SSL / TLS 1.0 / 1.1），並停用 `AllowAutoRedirect`。
+- **防拒絕服務（DoS / OOM / Slowloris）保護**：SMTP Banner 限制最多 32 行／單行 1,024 字元／總計 8 KB；Geo-IP 回應限制上限 64 KB；所有讀取皆採固定總逾時截止時間，防止慢速滴流拖延連線。
 - **遠端輸出淨化**：自動過濾控制字元與 Unicode 雙向隱藏字元（防止 Log Forging 與顯示欺騙）。
 - **輸入格式白名單驗證**：主機輸入限制最長 253 字元並透過 `Uri.CheckHostName` 驗證合法性。
 - **完整內網保護**：自動攔截 IPv4（RFC 1918、CGNAT、Link-Local、Multicast 等）與 IPv6（Loopback、Link-Local、Unique Local 等）內部 IP，不對外傳送。
